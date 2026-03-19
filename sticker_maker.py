@@ -784,14 +784,16 @@ class StickerMaker:
         else:
             merge = max(5, int(img_diag * 0.04))
 
-        # --- Border: scale with image size, ensure visible bubble ---
-        border = max(15, min(120, int(img_diag * 0.08)))
+        # --- Border: scale with shorter dimension to avoid overflow on
+        #     wide/tall images, but use diagonal for square-ish ones ---
+        short_side = min(h, w)
+        border = max(15, min(120, int(short_side * 0.12)))
 
         # --- Smoothing: scale with image size ---
-        smooth = max(5, min(55, int(img_diag * 0.06)))
+        smooth = max(5, min(55, int(short_side * 0.10)))
 
         # --- Corner rounding: scale with image size ---
-        round_val = max(5, min(35, int(img_diag * 0.04)))
+        round_val = max(5, min(35, int(short_side * 0.06)))
 
         # --- Min hole: scale with image area ---
         min_hole = max(100, min(5000, int(h * w * 0.005)))
