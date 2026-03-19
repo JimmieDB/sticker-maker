@@ -111,6 +111,7 @@ class StickerMaker:
         self.root.bind("<Control-x>", lambda e: self.root.quit())
         self.root.bind("<Control-l>", lambda e: self._load_preset())
         self.root.bind("<Control-s>", lambda e: self._save_preset())
+        self.root.bind("<Control-p>", lambda e: self._auto_process())
 
         # Top bar: file controls
         top = ttk.Frame(self.root, padding=6)
@@ -121,6 +122,7 @@ class StickerMaker:
         self.lbl_file.pack(side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Button(top, text="Export PNG...", command=self._export).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="Process", command=self._process).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(top, text="Auto+Process", command=self._auto_process).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="Auto", command=self._auto_estimate).pack(side=tk.RIGHT, padx=(6, 0))
 
         # Main area: preview left, controls right
@@ -149,8 +151,8 @@ class StickerMaker:
                          "Thickness of the sticker bubble border\n"
                          "around the artwork.")
         self._add_slider(ctrl_frame, "Merge Strength", self.var_merge, 0, 80,
-                         "Closes gaps between nearby elements\n"
-                         "(e.g. icon above text). Higher = more merging.")
+                         "Hull tightness for merging elements.\n"
+                         "Higher = bridges larger gaps (icon + text).")
         self._add_slider(ctrl_frame, "Smoothing", self.var_smooth, 1, 60,
                          "Controls how rounded/smooth the bubble\n"
                          "outline is. Higher = smoother.")
@@ -391,6 +393,14 @@ class StickerMaker:
     # ------------------------------------------------------------------ #
     #  Core processing pipeline
     # ------------------------------------------------------------------ #
+    def _auto_process(self):
+        """Run auto-estimation then process in one step."""
+        if self.source_image is None:
+            messagebox.showwarning("No Image", "Open an image first.")
+            return
+        self._auto_estimate()
+        self._process()
+
     def _process(self):
         if self.source_image is None:
             messagebox.showwarning("No Image", "Open an image first.")
@@ -423,47 +433,51 @@ class StickerMaker:
 
         # ---- Step 1: Build foreground mask ----
         fg_mask = self._detect_foreground(bgr, tolerance)
-        fg_count = np.count_nonzero(fg_mask)
-        log.debug("  Step 1 - Foreground pixels: %d / %d", fg_count, h * w)
+        log.debug("  Step 1 - Foreground pixels: %d / %d",
+                  np.count_nonzero(fg_mask), h * w)
 
-        # If the source had alpha, combine: only consider pixels that were
-        # both non-background AND non-transparent as foreground
+        # If the source had alpha, combine
         if self.source_alpha is not None:
             alpha_mask = (self.source_alpha > 10).astype(np.uint8) * 255
             fg_mask = cv2.bitwise_and(fg_mask, alpha_mask)
-            log.debug("  Alpha combined - Foreground pixels: %d", np.count_nonzero(fg_mask))
+            log.debug("  Alpha combined: %d", np.count_nonzero(fg_mask))
 
-        # ---- Step 2: Merge nearby components ----
-        if merge_px > 0:
-            kern_size = merge_px * 2 + 1
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                               (kern_size, kern_size))
-            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-            log.debug("  Step 2 - After merge: %d", np.count_nonzero(fg_mask))
+        # ---- Step 2: Remove tiny noise speckles (not content) ----
+        # Use a small fixed threshold so text chars aren't wiped out
+        noise_threshold = max(20, int(h * w * 0.0002))
+        fg_mask = self._remove_small_components(fg_mask, min_area=noise_threshold)
+        log.debug("  Step 2 - After noise removal (thresh=%d): %d",
+                  noise_threshold, np.count_nonzero(fg_mask))
 
-        # ---- Step 3: Remove small noise blobs ----
-        fg_mask = self._remove_small_components(fg_mask, min_area=min_hole)
-        log.debug("  Step 3 - After noise removal: %d", np.count_nonzero(fg_mask))
+        # ---- Step 3: Build concave hull silhouette (merge) ----
+        hull_mask = self._concave_hull_mask(fg_mask, merge_px)
+        log.debug("  Step 3 - After hull merge: %d", np.count_nonzero(hull_mask))
 
-        # ---- Step 4: Fill interior holes ----
-        fg_mask = self._fill_holes(fg_mask, min_hole_area=min_hole)
-        log.debug("  Step 4 - After hole fill: %d", np.count_nonzero(fg_mask))
+        # ---- Step 3b: Fill interior holes in the hull ----
+        hull_mask = self._fill_holes(hull_mask, min_hole_area=min_hole)
+        log.debug("  Step 3b - After hole fill: %d", np.count_nonzero(hull_mask))
 
-        # ---- Step 5: Expand outward for bubble border ----
+        # ---- Step 4: Expand the hull outward for bubble border ----
         if border_px > 0:
             kern_size = border_px * 2 + 1
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
                                                (kern_size, kern_size))
-            bubble_mask = cv2.dilate(fg_mask, kernel, iterations=1)
+            bubble_mask = cv2.dilate(hull_mask, kernel, iterations=1)
         else:
-            bubble_mask = fg_mask.copy()
-        log.debug("  Step 5 - After border expand: %d", np.count_nonzero(bubble_mask))
+            bubble_mask = hull_mask.copy()
+        log.debug("  Step 4 - After border expand: %d", np.count_nonzero(bubble_mask))
 
-        # ---- Step 6: Smooth and round the bubble outline ----
+        # ---- Step 5: Gaussian de-jag to remove pixel staircasing ----
+        dejag_k = max(3, (border_px // 3) * 2 + 1)
+        bubble_mask = cv2.GaussianBlur(bubble_mask, (dejag_k, dejag_k), 0)
+        _, bubble_mask = cv2.threshold(bubble_mask, 127, 255, cv2.THRESH_BINARY)
+        log.debug("  Step 5 - After de-jag: %d", np.count_nonzero(bubble_mask))
+
+        # ---- Step 6: Fillet corners for smooth rounded outline ----
         bubble_mask = self._smooth_mask(bubble_mask, smooth_px, round_px)
-        log.debug("  Step 6 - After smooth/round: %d", np.count_nonzero(bubble_mask))
+        log.debug("  Step 6 - After fillet: %d", np.count_nonzero(bubble_mask))
 
-        # ---- Step 7: Final hole fill after smoothing ----
+        # ---- Step 7: Final hole fill ----
         bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
         log.debug("  Step 7 - After final hole fill: %d", np.count_nonzero(bubble_mask))
 
@@ -471,7 +485,7 @@ class StickerMaker:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         rgba = np.dstack([rgb, bubble_mask])
         self.result_image = Image.fromarray(rgba, "RGBA")
-        log.debug("  Step 8 - Result image: %s, mode=%s",
+        log.debug("  Step 8 - Result: %s, mode=%s",
                   self.result_image.size, self.result_image.mode)
 
         self._show_pil_on_canvas(self.result_image)
@@ -501,6 +515,50 @@ class StickerMaker:
         fg_mask = (diff > tolerance).astype(np.uint8) * 255
 
         return fg_mask
+
+    @staticmethod
+    def _concave_hull_mask(mask: np.ndarray, tightness: int) -> np.ndarray:
+        """Build a merged silhouette around all foreground regions.
+
+        Dilates the foreground to bridge nearby gaps, then extracts the
+        outer silhouette contour and fills it. This produces a clean
+        merged shape without the bloating artifacts of morphological close.
+
+        tightness controls how far apart components can be and still merge:
+          - Higher values bridge larger gaps between elements
+          - Lower values keep components more separate
+          - 0 = no merging, just fill existing contours
+        """
+        if tightness <= 0:
+            return mask
+
+        h, w = mask.shape
+
+        # Dilate foreground to bridge gaps up to 2*tightness pixels apart
+        kern_size = tightness * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                           (kern_size, kern_size))
+        dilated = cv2.dilate(mask, kernel, iterations=1)
+
+        # Extract external contours of the dilated result — this is the
+        # merged outer silhouette, ignoring internal detail
+        contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return mask
+
+        # Fill the silhouette contours to get a solid merged shape
+        result = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(result, contours, -1, 255, cv2.FILLED)
+
+        # Erode back by the same amount to restore original size
+        # (we dilated only to find bridges, not to expand the shape)
+        result = cv2.erode(result, kernel, iterations=1)
+
+        # Ensure we don't lose any original foreground pixels
+        result = cv2.bitwise_or(result, mask)
+
+        return result
 
     def _remove_small_components(self, mask: np.ndarray,
                                  min_area: int) -> np.ndarray:
