@@ -1,8 +1,8 @@
 {
-  "tolerance": 65.0,
-  "border": 15.0,
-  "merge": 30.0,
-  "smooth": 20.0,
-  "round": 10.0,
-  "min_hole": 500.0
+  "tolerance": 28.9,
+  "border": 14.0,
+  "merge": 9.0,
+  "smooth": 28.0,
+  "round": 19.0,
+  "min_hole": 581.0
 }

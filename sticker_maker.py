@@ -121,6 +121,7 @@ class StickerMaker:
         self.lbl_file.pack(side=tk.LEFT, fill=tk.X, expand=True)
         ttk.Button(top, text="Export PNG...", command=self._export).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="Process", command=self._process).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(top, text="Auto", command=self._auto_estimate).pack(side=tk.RIGHT, padx=(6, 0))
 
         # Main area: preview left, controls right
         main = ttk.Frame(self.root)
@@ -458,17 +459,9 @@ class StickerMaker:
             bubble_mask = fg_mask.copy()
         log.debug("  Step 5 - After border expand: %d", np.count_nonzero(bubble_mask))
 
-        # ---- Step 6: Smooth the bubble outline ----
-        bubble_mask = self._smooth_mask(bubble_mask, smooth_px)
-        log.debug("  Step 6 - After smooth: %d", np.count_nonzero(bubble_mask))
-
-        # ---- Step 6b: Round off sharp corners ----
-        if round_px > 0:
-            rk = round_px * 2 + 1
-            round_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rk, rk))
-            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_OPEN, round_kernel)
-            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_CLOSE, round_kernel)
-            log.debug("  Step 6b - After rounding: %d", np.count_nonzero(bubble_mask))
+        # ---- Step 6: Smooth and round the bubble outline ----
+        bubble_mask = self._smooth_mask(bubble_mask, smooth_px, round_px)
+        log.debug("  Step 6 - After smooth/round: %d", np.count_nonzero(bubble_mask))
 
         # ---- Step 7: Final hole fill after smoothing ----
         bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
@@ -562,40 +555,260 @@ class StickerMaker:
                     filled[labels == i] = 255
             return filled
 
-    def _smooth_mask(self, mask: np.ndarray, strength: int) -> np.ndarray:
-        """Smooth a binary mask using contour approximation and Gaussian blur.
+    def _smooth_mask(self, mask: np.ndarray, smooth_strength: int,
+                     round_radius: int) -> np.ndarray:
+        """Smooth a binary mask using adaptive corner filleting.
 
-        This produces a rounded, natural-looking sticker bubble edge.
+        Simplifies contours to find dominant straight edges, then rounds
+        only the corners where edges meet. Straight segments stay straight.
+
+        smooth_strength controls how aggressively the contour is simplified
+        (higher = fewer vertices, straighter edges).
+        round_radius controls the fillet radius at corners (higher = rounder).
         """
-        if strength < 1:
+        if smooth_strength < 1 and round_radius < 1:
             return mask
 
-        # Gaussian blur to soften edges, then re-threshold
-        ksize = strength * 2 + 1
-        if ksize % 2 == 0:
-            ksize += 1
-        blurred = cv2.GaussianBlur(mask, (ksize, ksize), 0)
-        _, smooth = cv2.threshold(blurred, 127, 255, cv2.THRESH_BINARY)
-
-        # Additionally, find contours and redraw with smoothed approximation
-        contours, _ = cv2.findContours(smooth, cv2.RETR_EXTERNAL,
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
-            return smooth
+            return mask
 
-        # Approximate contours to reduce jaggedness
-        epsilon = strength * 0.5
         result = np.zeros_like(mask)
-        for cnt in contours:
-            approx = cv2.approxPolyDP(cnt, epsilon, True)
-            cv2.drawContours(result, [approx], -1, 255, cv2.FILLED)
 
-        # One more gentle blur + threshold for final smoothness
-        gentle_k = max(3, (strength // 2) * 2 + 1)
-        result = cv2.GaussianBlur(result, (gentle_k, gentle_k), 0)
-        _, result = cv2.threshold(result, 127, 255, cv2.THRESH_BINARY)
+        for cnt in contours:
+            filleted = self._fillet_contour(cnt, smooth_strength, round_radius)
+            if filleted is not None and len(filleted) >= 3:
+                cv2.drawContours(result, [filleted], -1, 255, cv2.FILLED)
+            else:
+                cv2.drawContours(result, [cnt], -1, 255, cv2.FILLED)
 
         return result
+
+    @staticmethod
+    def _fillet_contour(contour: np.ndarray, simplify: int,
+                        radius: int) -> Optional[np.ndarray]:
+        """Simplify a contour and round its corners with arc fillets.
+
+        Straight edges are preserved. Only corners get rounded.
+        simplify: epsilon for polygon simplification (higher = fewer vertices).
+        radius: fillet arc radius in pixels.
+        """
+        perimeter = cv2.arcLength(contour, True)
+        if perimeter < 10:
+            return contour
+
+        # Simplify: reduce contour to dominant vertices
+        epsilon = max(1.0, simplify * 0.8)
+        simplified = cv2.approxPolyDP(contour, epsilon, True)
+        pts = simplified.reshape(-1, 2).astype(np.float64)
+        n = len(pts)
+
+        if n < 3:
+            return contour
+
+        if radius < 1:
+            return simplified
+
+        # Build filleted polygon by rounding each corner
+        fillet_radius = float(radius)
+        output_pts = []
+
+        for i in range(n):
+            p_prev = pts[(i - 1) % n]
+            p_curr = pts[i]
+            p_next = pts[(i + 1) % n]
+
+            # Vectors from current point to neighbors
+            v_in = p_prev - p_curr
+            v_out = p_next - p_curr
+            len_in = np.linalg.norm(v_in)
+            len_out = np.linalg.norm(v_out)
+
+            if len_in < 1e-6 or len_out < 1e-6:
+                output_pts.append(p_curr)
+                continue
+
+            # Unit vectors
+            u_in = v_in / len_in
+            u_out = v_out / len_out
+
+            # Angle between edges at this corner
+            dot = np.clip(np.dot(u_in, u_out), -1.0, 1.0)
+            angle = np.arccos(dot)
+
+            # Nearly straight (angle close to pi) — no fillet needed
+            if angle > np.pi - 0.05:
+                output_pts.append(p_curr)
+                continue
+
+            # Fillet: the tangent length from the corner to where the arc starts
+            half_angle = angle / 2.0
+            tan_len = fillet_radius / np.tan(half_angle) if half_angle > 1e-6 else 0
+
+            # Clamp tangent length so it doesn't exceed half the edge length
+            max_tan = min(len_in, len_out) * 0.45
+            if tan_len > max_tan:
+                tan_len = max_tan
+
+            # Tangent points on each edge
+            t_in = p_curr + u_in * tan_len
+            t_out = p_curr + u_out * tan_len
+
+            # Arc center: offset from corner along the angle bisector
+            bisector = u_in + u_out
+            bis_len = np.linalg.norm(bisector)
+            if bis_len < 1e-6:
+                output_pts.append(p_curr)
+                continue
+            bisector = bisector / bis_len
+
+            # Distance from corner to arc center
+            actual_radius = tan_len * np.tan(half_angle)
+            if actual_radius < 1e-6:
+                output_pts.append(p_curr)
+                continue
+            center_dist = actual_radius / np.sin(half_angle)
+            center = p_curr + bisector * center_dist
+
+            # Generate arc points from t_in to t_out around center
+            angle_in = np.arctan2(t_in[1] - center[1], t_in[0] - center[0])
+            angle_out = np.arctan2(t_out[1] - center[1], t_out[0] - center[0])
+
+            # Determine arc direction (always take the shorter arc on the
+            # outside of the polygon)
+            cross = u_in[0] * u_out[1] - u_in[1] * u_out[0]
+            if cross > 0:
+                # CW arc
+                if angle_out > angle_in:
+                    angle_out -= 2 * np.pi
+                n_arc = max(4, int(abs(angle_in - angle_out) * actual_radius / 3))
+                arc_angles = np.linspace(angle_in, angle_out, n_arc)
+            else:
+                # CCW arc
+                if angle_out < angle_in:
+                    angle_out += 2 * np.pi
+                n_arc = max(4, int(abs(angle_out - angle_in) * actual_radius / 3))
+                arc_angles = np.linspace(angle_in, angle_out, n_arc)
+
+            for a in arc_angles:
+                output_pts.append(center + actual_radius * np.array([np.cos(a), np.sin(a)]))
+
+        if len(output_pts) < 3:
+            return simplified
+
+        result = np.array(output_pts, dtype=np.int32)
+        return result.reshape(-1, 1, 2)
+
+    def _auto_estimate(self):
+        """Analyze the loaded image and set sliders to estimated-good values."""
+        if self.source_image is None:
+            messagebox.showwarning("No Image", "Open an image first.")
+            return
+
+        bgr = self.source_image
+        h, w = bgr.shape[:2]
+        img_diag = np.sqrt(h * h + w * w)
+
+        # --- Tolerance: analyze background uniformity ---
+        sample_size = max(5, min(h // 10, w // 10, 30))
+        corners = [
+            bgr[0:sample_size, 0:sample_size],
+            bgr[0:sample_size, w - sample_size:w],
+            bgr[h - sample_size:h, 0:sample_size],
+            bgr[h - sample_size:h, w - sample_size:w],
+        ]
+        samples = np.vstack([c.reshape(-1, 3) for c in corners]).astype(np.float32)
+        bg_color = np.median(samples, axis=0)
+        bg_std = np.std(np.linalg.norm(samples - bg_color, axis=1))
+        # If background is very uniform, low tolerance works; noisy needs more
+        tolerance = max(10, min(80, bg_std * 3 + 15))
+
+        # --- Build a quick foreground mask to analyze content ---
+        diff = np.linalg.norm(bgr.astype(np.float32) - bg_color, axis=2)
+        quick_mask = (diff > tolerance).astype(np.uint8) * 255
+        if self.source_alpha is not None:
+            alpha_mask = (self.source_alpha > 10).astype(np.uint8) * 255
+            quick_mask = cv2.bitwise_and(quick_mask, alpha_mask)
+
+        fg_ratio = np.count_nonzero(quick_mask) / (h * w)
+
+        # --- Find bounding boxes of components to gauge gaps ---
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            quick_mask, connectivity=8
+        )
+        # Filter out tiny noise
+        min_component = max(50, h * w * 0.001)
+        valid = [i for i in range(1, num_labels)
+                 if stats[i, cv2.CC_STAT_AREA] >= min_component]
+
+        if len(valid) >= 2:
+            # For each component, find the gap to its nearest neighbor.
+            # Use the nearest-neighbor gap (not all-pairs) to avoid being
+            # thrown off by distant components.
+            bboxes = []
+            centers = []
+            for i in valid:
+                bx = stats[i, cv2.CC_STAT_LEFT]
+                by = stats[i, cv2.CC_STAT_TOP]
+                bw = stats[i, cv2.CC_STAT_WIDTH]
+                bh = stats[i, cv2.CC_STAT_HEIGHT]
+                bboxes.append((bx, by, bx + bw, by + bh))
+                centers.append((bx + bw / 2, by + bh / 2))
+
+            # For each component, find its nearest neighbor gap
+            nn_gaps = []
+            for i in range(len(bboxes)):
+                x1a, y1a, x2a, y2a = bboxes[i]
+                best_gap = float("inf")
+                for j in range(len(bboxes)):
+                    if i == j:
+                        continue
+                    x1b, y1b, x2b, y2b = bboxes[j]
+                    # Signed distances between bbox edges
+                    dx = max(0, x1b - x2a, x1a - x2b)
+                    dy = max(0, y1b - y2a, y1a - y2b)
+                    gap = max(dx, dy)
+                    best_gap = min(best_gap, gap)
+                if best_gap < float("inf"):
+                    nn_gaps.append(best_gap)
+
+            if nn_gaps:
+                # Use the 75th percentile of nearest-neighbor gaps
+                # This bridges most gaps without being thrown off by outliers
+                nn_gaps.sort()
+                p75 = nn_gaps[int(len(nn_gaps) * 0.75)]
+                merge = max(5, min(80, int(p75 * 1.5 + 5)))
+            else:
+                merge = max(5, int(img_diag * 0.04))
+        else:
+            merge = max(5, int(img_diag * 0.04))
+
+        # --- Border: scale with image size, ensure visible bubble ---
+        border = max(15, min(120, int(img_diag * 0.08)))
+
+        # --- Smoothing: scale with image size ---
+        smooth = max(5, min(55, int(img_diag * 0.06)))
+
+        # --- Corner rounding: scale with image size ---
+        round_val = max(5, min(35, int(img_diag * 0.04)))
+
+        # --- Min hole: scale with image area ---
+        min_hole = max(100, min(5000, int(h * w * 0.005)))
+
+        log.info("Auto-estimate: tol=%.1f, border=%d, merge=%d, smooth=%d, "
+                 "round=%d, hole=%d (diag=%.0f, fg_ratio=%.2f, components=%d)",
+                 tolerance, border, merge, smooth, round_val, min_hole,
+                 img_diag, fg_ratio, len(valid))
+
+        self.var_tolerance.set(round(tolerance, 1))
+        self.var_border.set(border)
+        self.var_merge.set(merge)
+        self.var_smooth.set(smooth)
+        self.var_round.set(round_val)
+        self.var_min_hole.set(min_hole)
+
+        self.status.config(text="Auto-estimated settings applied. Click Process.")
 
     # ------------------------------------------------------------------ #
     #  Preview rendering
