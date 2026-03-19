@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""
+Sticker Maker - Creates print-then-cut PNGs for Cricut Design Space.
+
+Takes a logo/image, removes the background, builds a smooth rounded
+"sticker bubble" silhouette around the visible artwork, and exports
+a single transparent PNG where the transparency boundary defines
+the Cricut cut path.
+
+Requires: pip install pillow opencv-python numpy
+"""
+
+import argparse
+import json
+import logging
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+log = logging.getLogger("sticker_maker")
+
+
+class StickerMaker:
+    """Main application class for the Sticker Maker GUI."""
+
+    # Hard-coded fallback defaults
+    BUILTIN_DEFAULTS = {
+        "tolerance": 30.0,
+        "border": 40.0,
+        "merge": 30.0,
+        "smooth": 25.0,
+        "round": 15.0,
+        "min_hole": 500.0,
+    }
+
+    # Path for optional user defaults file (next to the script)
+    DEFAULTS_PATH = Path(__file__).parent / "sticker_defaults.json"
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Sticker Maker - Cricut Print-Then-Cut")
+        self.root.geometry("1100x820")
+        self.root.minsize(900, 700)
+
+        self.source_image: Optional[np.ndarray] = None  # BGR, original
+        self.source_alpha: Optional[np.ndarray] = None   # original alpha if present
+        self.source_path: Optional[Path] = None
+        self.result_image: Optional[Image.Image] = None  # final PIL RGBA
+
+        # Load defaults: built-in, then overlay user defaults file if present
+        defaults = self._load_defaults()
+
+        # --- Slider variables ---
+        self.var_tolerance = tk.DoubleVar(value=defaults["tolerance"])
+        self.var_border = tk.DoubleVar(value=defaults["border"])
+        self.var_merge = tk.DoubleVar(value=defaults["merge"])
+        self.var_smooth = tk.DoubleVar(value=defaults["smooth"])
+        self.var_round = tk.DoubleVar(value=defaults["round"])
+        self.var_min_hole = tk.DoubleVar(value=defaults["min_hole"])
+
+        # Map setting keys to their tk vars for load/save
+        self._settings_map = {
+            "tolerance": self.var_tolerance,
+            "border": self.var_border,
+            "merge": self.var_merge,
+            "smooth": self.var_smooth,
+            "round": self.var_round,
+            "min_hole": self.var_min_hole,
+        }
+
+        self._build_gui()
+
+    # ------------------------------------------------------------------ #
+    #  GUI layout
+    # ------------------------------------------------------------------ #
+    def _build_gui(self):
+        # Menu bar
+        menubar = tk.Menu(self.root)
+        self.root.config(menu=menubar)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Open Image...", accelerator="Ctrl+O",
+                              command=self._open_file)
+        file_menu.add_command(label="Export PNG...", accelerator="Ctrl+E",
+                              command=self._export)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", accelerator="Ctrl+X",
+                              command=self.root.quit)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        settings_menu = tk.Menu(menubar, tearoff=0)
+        settings_menu.add_command(label="Load Preset...", accelerator="Ctrl+L",
+                                  command=self._load_preset)
+        settings_menu.add_command(label="Save Preset...", accelerator="Ctrl+S",
+                                  command=self._save_preset)
+        settings_menu.add_separator()
+        settings_menu.add_command(label="Save as Defaults",
+                                  command=self._save_as_defaults)
+        settings_menu.add_command(label="Reset to Defaults",
+                                  command=self._reset_to_defaults)
+        menubar.add_cascade(label="Settings", menu=settings_menu)
+
+        # Keyboard shortcuts
+        self.root.bind("<Control-o>", lambda e: self._open_file())
+        self.root.bind("<Control-e>", lambda e: self._export())
+        self.root.bind("<Control-x>", lambda e: self.root.quit())
+        self.root.bind("<Control-l>", lambda e: self._load_preset())
+        self.root.bind("<Control-s>", lambda e: self._save_preset())
+
+        # Top bar: file controls
+        top = ttk.Frame(self.root, padding=6)
+        top.pack(fill=tk.X)
+
+        ttk.Button(top, text="Open Image...", command=self._open_file).pack(side=tk.LEFT, padx=(0, 6))
+        self.lbl_file = ttk.Label(top, text="No file loaded", foreground="gray")
+        self.lbl_file.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(top, text="Export PNG...", command=self._export).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(top, text="Process", command=self._process).pack(side=tk.RIGHT, padx=(6, 0))
+
+        # Main area: preview left, controls right
+        main = ttk.Frame(self.root)
+        main.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
+        main.columnconfigure(0, weight=3)
+        main.columnconfigure(1, weight=0)
+        main.rowconfigure(0, weight=1)
+
+        # Preview panel
+        preview_frame = ttk.LabelFrame(main, text="Preview", padding=4)
+        preview_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        preview_frame.rowconfigure(0, weight=1)
+        preview_frame.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(preview_frame, bg="#cccccc", width=600, height=500)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        # Controls panel
+        ctrl_frame = ttk.LabelFrame(main, text="Controls", padding=8)
+        ctrl_frame.grid(row=0, column=1, sticky="nsew")
+
+        self._add_slider(ctrl_frame, "BG Tolerance", self.var_tolerance, 0, 120,
+                         "How aggressively to detect and remove the background.\n"
+                         "Higher = more pixels treated as background.")
+        self._add_slider(ctrl_frame, "Border Size (px)", self.var_border, 5, 120,
+                         "Thickness of the sticker bubble border\n"
+                         "around the artwork.")
+        self._add_slider(ctrl_frame, "Merge Strength", self.var_merge, 0, 80,
+                         "Closes gaps between nearby elements\n"
+                         "(e.g. icon above text). Higher = more merging.")
+        self._add_slider(ctrl_frame, "Smoothing", self.var_smooth, 1, 60,
+                         "Controls how rounded/smooth the bubble\n"
+                         "outline is. Higher = smoother.")
+        self._add_slider(ctrl_frame, "Corner Rounding", self.var_round, 0, 40,
+                         "Rounds off sharp corners and angles in the\n"
+                         "bubble shape. Higher = more bubble-like.")
+        self._add_slider(ctrl_frame, "Min Hole Size", self.var_min_hole, 50, 5000,
+                         "Holes inside the bubble smaller than this\n"
+                         "(in pixels) will be filled in.")
+
+        ttk.Separator(ctrl_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=10)
+
+        # Info label
+        info = ttk.Label(ctrl_frame, text=(
+            "Workflow:\n"
+            "1. Open a logo/image\n"
+            "2. Adjust sliders\n"
+            "3. Click Process\n"
+            "4. Export PNG\n\n"
+            "The exported PNG's\n"
+            "transparency boundary\n"
+            "is the Cricut cut line."
+        ), justify=tk.LEFT, foreground="#555555")
+        info.pack(anchor=tk.W, pady=(0, 10))
+
+        # Status bar
+        self.status = ttk.Label(self.root, text="Ready", relief=tk.SUNKEN, padding=2)
+        self.status.pack(fill=tk.X, side=tk.BOTTOM)
+
+        # Bind canvas resize to redraw preview
+        self.canvas.bind("<Configure>", lambda e: self._update_preview())
+
+    def _add_slider(self, parent, label: str, var: tk.DoubleVar,
+                    from_: float, to: float, tooltip: str):
+        frame = ttk.Frame(parent)
+        frame.pack(fill=tk.X, pady=(0, 8))
+
+        lbl = ttk.Label(frame, text=label)
+        lbl.pack(anchor=tk.W)
+
+        # Row with slider, [-], [+], and entry
+        row = ttk.Frame(frame)
+        row.pack(fill=tk.X)
+
+        scale = ttk.Scale(row, from_=from_, to=to, variable=var,
+                          orient=tk.HORIZONTAL)
+        scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def clamp_and_set(value):
+            clamped = max(from_, min(to, value))
+            var.set(round(clamped, 2))
+            _sync_entry()
+
+        def decrement():
+            clamp_and_set(var.get() - 1)
+
+        def increment():
+            clamp_and_set(var.get() + 1)
+
+        ttk.Button(row, text="-", width=2, command=decrement).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(row, text="+", width=2, command=increment).pack(side=tk.LEFT, padx=(2, 4))
+
+        entry = ttk.Entry(row, width=7, justify=tk.RIGHT)
+        entry.pack(side=tk.LEFT)
+
+        def _sync_entry(*_args):
+            """Keep entry in sync when var changes (slider or buttons)."""
+            val = var.get()
+            # Show as int if it's a whole number, otherwise 2 decimal places
+            text = str(int(val)) if val == int(val) else f"{val:.2f}"
+            entry.delete(0, tk.END)
+            entry.insert(0, text)
+
+        def _on_entry_commit(_event=None):
+            """Parse entry text and update var."""
+            try:
+                value = float(entry.get())
+                clamp_and_set(value)
+            except ValueError:
+                _sync_entry()  # revert to current var value
+
+        var.trace_add("write", _sync_entry)
+        entry.bind("<Return>", _on_entry_commit)
+        entry.bind("<FocusOut>", _on_entry_commit)
+
+        # Initialize entry with current value
+        _sync_entry()
+
+        # Simple tooltip via binding
+        tip_text = tooltip
+
+        def show_tip(event, text=tip_text, widget=lbl):
+            self.status.config(text=text.replace("\n", " "))
+
+        def hide_tip(event):
+            self.status.config(text="Ready")
+
+        lbl.bind("<Enter>", show_tip)
+        lbl.bind("<Leave>", hide_tip)
+
+    # ------------------------------------------------------------------ #
+    #  Settings / Presets
+    # ------------------------------------------------------------------ #
+    def _get_settings_dict(self) -> dict:
+        """Return current slider values as a plain dict."""
+        return {key: var.get() for key, var in self._settings_map.items()}
+
+    def _apply_settings_dict(self, data: dict):
+        """Apply settings from a dict, ignoring unknown keys."""
+        for key, var in self._settings_map.items():
+            if key in data:
+                try:
+                    var.set(float(data[key]))
+                except (ValueError, TypeError):
+                    pass
+
+    def _load_defaults(self) -> dict:
+        """Load defaults: built-in, then overlay user defaults file if present."""
+        defaults = dict(self.BUILTIN_DEFAULTS)
+        if self.DEFAULTS_PATH.exists():
+            try:
+                with open(self.DEFAULTS_PATH) as f:
+                    user_defaults = json.load(f)
+                for key in defaults:
+                    if key in user_defaults:
+                        defaults[key] = float(user_defaults[key])
+            except (json.JSONDecodeError, OSError) as e:
+                log.warning("Could not load defaults file: %s", e)
+        return defaults
+
+    def _save_as_defaults(self):
+        """Save current slider values as the user defaults file."""
+        data = self._get_settings_dict()
+        try:
+            with open(self.DEFAULTS_PATH, "w") as f:
+                json.dump(data, f, indent=2)
+            self.status.config(text=f"Defaults saved to {self.DEFAULTS_PATH.name}")
+        except OSError as e:
+            messagebox.showerror("Save Error", str(e))
+
+    def _reset_to_defaults(self):
+        """Reset sliders to defaults (user defaults file if present, else built-in)."""
+        defaults = self._load_defaults()
+        self._apply_settings_dict(defaults)
+        self.status.config(text="Settings reset to defaults")
+
+    def _load_preset(self):
+        """Load a preset JSON file and apply matching settings."""
+        path = filedialog.askopenfilename(
+            title="Load Preset",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            self._apply_settings_dict(data)
+            self.status.config(text=f"Preset loaded: {Path(path).name}")
+        except (json.JSONDecodeError, OSError) as e:
+            messagebox.showerror("Load Error", str(e))
+
+    def _save_preset(self):
+        """Save current slider values to a preset JSON file."""
+        path = filedialog.asksaveasfilename(
+            title="Save Preset",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w") as f:
+                json.dump(self._get_settings_dict(), f, indent=2)
+            self.status.config(text=f"Preset saved: {Path(path).name}")
+        except OSError as e:
+            messagebox.showerror("Save Error", str(e))
+
+    # ------------------------------------------------------------------ #
+    #  File I/O
+    # ------------------------------------------------------------------ #
+    def _open_file(self):
+        path = filedialog.askopenfilename(
+            title="Select Logo / Image",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+
+        self.source_path = Path(path)
+
+        # Read with PIL first to handle alpha correctly
+        pil_img = Image.open(path)
+        if pil_img.mode == "RGBA":
+            # Separate alpha
+            arr = np.array(pil_img)
+            self.source_alpha = arr[:, :, 3].copy()
+            bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
+        else:
+            pil_img = pil_img.convert("RGB")
+            arr = np.array(pil_img)
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            self.source_alpha = None
+
+        self.source_image = bgr
+        self.result_image = None
+        self.lbl_file.config(text=self.source_path.name, foreground="black")
+        self.status.config(text=f"Loaded: {self.source_path.name}  "
+                           f"({bgr.shape[1]}x{bgr.shape[0]})")
+
+        # Show original as preview
+        self._show_pil_on_canvas(pil_img.convert("RGBA"))
+
+    def _export(self):
+        if self.result_image is None:
+            messagebox.showwarning("No Result", "Process an image first.")
+            return
+
+        stem = self.source_path.stem if self.source_path else "sticker"
+        default_name = f"{stem}_sticker.png"
+
+        path = filedialog.asksaveasfilename(
+            title="Export Sticker PNG",
+            defaultextension=".png",
+            initialfile=default_name,
+            filetypes=[("PNG files", "*.png")],
+        )
+        if not path:
+            return
+
+        self.result_image.save(path, "PNG", optimize=True)
+        self.status.config(text=f"Exported: {path}")
+
+    # ------------------------------------------------------------------ #
+    #  Core processing pipeline
+    # ------------------------------------------------------------------ #
+    def _process(self):
+        if self.source_image is None:
+            messagebox.showwarning("No Image", "Open an image first.")
+            return
+
+        self.status.config(text="Processing...")
+        self.root.update_idletasks()
+
+        try:
+            self._run_pipeline()
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.status.config(text=f"Error: {e}")
+            messagebox.showerror("Processing Error", str(e))
+
+    def _run_pipeline(self):
+        bgr = self.source_image
+        h, w = bgr.shape[:2]
+        tolerance = self.var_tolerance.get()
+        border_px = int(round(self.var_border.get()))
+        merge_px = int(round(self.var_merge.get()))
+        smooth_px = int(round(self.var_smooth.get()))
+        round_px = int(round(self.var_round.get()))
+        min_hole = int(round(self.var_min_hole.get()))
+
+        log.debug("Processing: %dx%d, tol=%s, border=%d, merge=%d, smooth=%d, "
+                  "round=%d, hole=%d", w, h, tolerance, border_px, merge_px,
+                  smooth_px, round_px, min_hole)
+
+        # ---- Step 1: Build foreground mask ----
+        fg_mask = self._detect_foreground(bgr, tolerance)
+        fg_count = np.count_nonzero(fg_mask)
+        log.debug("  Step 1 - Foreground pixels: %d / %d", fg_count, h * w)
+
+        # If the source had alpha, combine: only consider pixels that were
+        # both non-background AND non-transparent as foreground
+        if self.source_alpha is not None:
+            alpha_mask = (self.source_alpha > 10).astype(np.uint8) * 255
+            fg_mask = cv2.bitwise_and(fg_mask, alpha_mask)
+            log.debug("  Alpha combined - Foreground pixels: %d", np.count_nonzero(fg_mask))
+
+        # ---- Step 2: Merge nearby components ----
+        if merge_px > 0:
+            kern_size = merge_px * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                               (kern_size, kern_size))
+            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+            log.debug("  Step 2 - After merge: %d", np.count_nonzero(fg_mask))
+
+        # ---- Step 3: Remove small noise blobs ----
+        fg_mask = self._remove_small_components(fg_mask, min_area=min_hole)
+        log.debug("  Step 3 - After noise removal: %d", np.count_nonzero(fg_mask))
+
+        # ---- Step 4: Fill interior holes ----
+        fg_mask = self._fill_holes(fg_mask, min_hole_area=min_hole)
+        log.debug("  Step 4 - After hole fill: %d", np.count_nonzero(fg_mask))
+
+        # ---- Step 5: Expand outward for bubble border ----
+        if border_px > 0:
+            kern_size = border_px * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                               (kern_size, kern_size))
+            bubble_mask = cv2.dilate(fg_mask, kernel, iterations=1)
+        else:
+            bubble_mask = fg_mask.copy()
+        log.debug("  Step 5 - After border expand: %d", np.count_nonzero(bubble_mask))
+
+        # ---- Step 6: Smooth the bubble outline ----
+        bubble_mask = self._smooth_mask(bubble_mask, smooth_px)
+        log.debug("  Step 6 - After smooth: %d", np.count_nonzero(bubble_mask))
+
+        # ---- Step 6b: Round off sharp corners ----
+        if round_px > 0:
+            rk = round_px * 2 + 1
+            round_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rk, rk))
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_OPEN, round_kernel)
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_CLOSE, round_kernel)
+            log.debug("  Step 6b - After rounding: %d", np.count_nonzero(bubble_mask))
+
+        # ---- Step 7: Final hole fill after smoothing ----
+        bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
+        log.debug("  Step 7 - After final hole fill: %d", np.count_nonzero(bubble_mask))
+
+        # ---- Step 8: Compose final RGBA image ----
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        rgba = np.dstack([rgb, bubble_mask])
+        self.result_image = Image.fromarray(rgba, "RGBA")
+        log.debug("  Step 8 - Result image: %s, mode=%s",
+                  self.result_image.size, self.result_image.mode)
+
+        self._show_pil_on_canvas(self.result_image)
+        self.status.config(text="Processing complete. Ready to export.")
+
+    def _detect_foreground(self, bgr: np.ndarray, tolerance: int) -> np.ndarray:
+        """Detect foreground by comparing each pixel to the dominant background color.
+
+        Samples corners to estimate background color, then marks pixels that
+        differ from it beyond the tolerance as foreground.
+        """
+        h, w = bgr.shape[:2]
+
+        # Sample corner regions (top-left, top-right, bottom-left, bottom-right)
+        sample_size = max(5, min(h // 10, w // 10, 30))
+        corners = [
+            bgr[0:sample_size, 0:sample_size],
+            bgr[0:sample_size, w - sample_size:w],
+            bgr[h - sample_size:h, 0:sample_size],
+            bgr[h - sample_size:h, w - sample_size:w],
+        ]
+        samples = np.vstack([c.reshape(-1, 3) for c in corners])
+        bg_color = np.median(samples, axis=0).astype(np.float32)
+
+        # Color distance from background
+        diff = np.linalg.norm(bgr.astype(np.float32) - bg_color, axis=2)
+        fg_mask = (diff > tolerance).astype(np.uint8) * 255
+
+        return fg_mask
+
+    def _remove_small_components(self, mask: np.ndarray,
+                                 min_area: int) -> np.ndarray:
+        """Remove connected components smaller than min_area."""
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask, connectivity=8
+        )
+        cleaned = np.zeros_like(mask)
+        for i in range(1, num_labels):  # skip background label 0
+            if stats[i, cv2.CC_STAT_AREA] >= min_area:
+                cleaned[labels == i] = 255
+        return cleaned
+
+    def _fill_holes(self, mask: np.ndarray, min_hole_area: int) -> np.ndarray:
+        """Fill holes (black regions inside white) in a binary mask.
+
+        If min_hole_area > 0, only fills holes smaller than that area.
+        If min_hole_area == 0, fills all holes.
+        """
+        # Flood-fill from top-left corner of inverted mask to find exterior
+        inv = cv2.bitwise_not(mask)
+        h, w = inv.shape
+
+        # Use flood fill on a padded copy
+        padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+        padded[1:-1, 1:-1] = inv
+
+        if min_hole_area == 0:
+            # Fill all holes: flood from corner to mark exterior, rest is holes
+            # Padding must be 255 so it connects to the exterior of the inverted mask
+            padded = np.full((h + 2, w + 2), 255, dtype=np.uint8)
+            padded[1:-1, 1:-1] = inv
+            flood = padded.copy()
+            cv2.floodFill(flood, None, (0, 0), 128)
+            # Anything still 255 in flood is an interior hole (not reachable from exterior)
+            holes = (flood[1:-1, 1:-1] == 255).astype(np.uint8) * 255
+            return cv2.bitwise_or(mask, holes)
+        else:
+            # Find hole components and fill only small ones
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                inv, connectivity=8
+            )
+            filled = mask.copy()
+            for i in range(1, num_labels):
+                area = stats[i, cv2.CC_STAT_AREA]
+                # Check if this component touches the border (exterior)
+                component_mask = (labels == i).astype(np.uint8)
+                if (component_mask[0, :].any() or component_mask[-1, :].any() or
+                        component_mask[:, 0].any() or component_mask[:, -1].any()):
+                    continue  # exterior region, skip
+                if area < min_hole_area:
+                    filled[labels == i] = 255
+            return filled
+
+    def _smooth_mask(self, mask: np.ndarray, strength: int) -> np.ndarray:
+        """Smooth a binary mask using contour approximation and Gaussian blur.
+
+        This produces a rounded, natural-looking sticker bubble edge.
+        """
+        if strength < 1:
+            return mask
+
+        # Gaussian blur to soften edges, then re-threshold
+        ksize = strength * 2 + 1
+        if ksize % 2 == 0:
+            ksize += 1
+        blurred = cv2.GaussianBlur(mask, (ksize, ksize), 0)
+        _, smooth = cv2.threshold(blurred, 127, 255, cv2.THRESH_BINARY)
+
+        # Additionally, find contours and redraw with smoothed approximation
+        contours, _ = cv2.findContours(smooth, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return smooth
+
+        # Approximate contours to reduce jaggedness
+        epsilon = strength * 0.5
+        result = np.zeros_like(mask)
+        for cnt in contours:
+            approx = cv2.approxPolyDP(cnt, epsilon, True)
+            cv2.drawContours(result, [approx], -1, 255, cv2.FILLED)
+
+        # One more gentle blur + threshold for final smoothness
+        gentle_k = max(3, (strength // 2) * 2 + 1)
+        result = cv2.GaussianBlur(result, (gentle_k, gentle_k), 0)
+        _, result = cv2.threshold(result, 127, 255, cv2.THRESH_BINARY)
+
+        return result
+
+    # ------------------------------------------------------------------ #
+    #  Preview rendering
+    # ------------------------------------------------------------------ #
+    def _show_pil_on_canvas(self, pil_image: Image.Image):
+        """Display a PIL RGBA image on the canvas, fitting it to canvas size."""
+        self._preview_source = pil_image
+        # Try immediately, and also schedule a deferred draw in case
+        # the canvas hasn't been laid out yet
+        self.root.update_idletasks()
+        self._update_preview()
+        self.root.after(50, self._update_preview)
+
+    def _update_preview(self, _event=None):
+        """Redraw the preview image scaled to fit the current canvas size."""
+        if not hasattr(self, "_preview_source") or self._preview_source is None:
+            return
+
+        pil_image = self._preview_source
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw < 10 or ch < 10:
+            return
+
+        iw, ih = pil_image.size
+        scale = min(cw / iw, ch / ih, 1.0)
+        new_w = max(1, int(iw * scale))
+        new_h = max(1, int(ih * scale))
+
+        # Composite onto checkerboard to show transparency
+        display = self._make_checkerboard(new_w, new_h, 12)
+        resized = pil_image.resize((new_w, new_h), Image.LANCZOS)
+        display.paste(resized, (0, 0), resized)
+
+        self._tk_photo = ImageTk.PhotoImage(display)
+        self.canvas.delete("all")
+        self.canvas.create_image(cw // 2, ch // 2, image=self._tk_photo,
+                                 anchor=tk.CENTER)
+
+    @staticmethod
+    def _make_checkerboard(w: int, h: int, sq: int) -> Image.Image:
+        """Create a checkerboard pattern using NumPy (fast)."""
+        xs = np.arange(w) // sq
+        ys = np.arange(h) // sq
+        grid = (xs[np.newaxis, :] + ys[:, np.newaxis]) % 2
+        c1, c2 = np.array([200, 200, 200]), np.array([240, 240, 240])
+        img_arr = np.where(grid[:, :, np.newaxis] == 0, c1, c2).astype(np.uint8)
+        return Image.fromarray(img_arr, "RGB")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sticker Maker - Cricut Print-Then-Cut")
+    parser.add_argument("-v", "--verbose", action="count", default=0,
+                        help="Increase output verbosity (-v for info, -vv for debug)")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="Suppress all output except errors")
+    args = parser.parse_args()
+
+    if args.quiet:
+        level = logging.ERROR
+    elif args.verbose >= 2:
+        level = logging.DEBUG
+    elif args.verbose == 1:
+        level = logging.INFO
+    else:
+        level = logging.WARNING
+
+    logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
+
+    root = tk.Tk()
+    StickerMaker(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
