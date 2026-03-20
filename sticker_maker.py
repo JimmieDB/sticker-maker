@@ -529,9 +529,8 @@ class StickerMaker:
             if 0 <= idx < len(pipeline_names):
                 selected = pipeline_names[idx]
                 self.var_pipeline.set(selected)
-                self.status.config(
-                    text=f"Selected pipeline: {selected}. Click Process.")
                 win.destroy()
+                self._process()
 
         canvas.bind("<Button-1>", on_click)
         self.status.config(text="Click a tile to select that pipeline.")
