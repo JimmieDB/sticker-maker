@@ -36,6 +36,14 @@ class StickerMaker:
         "smooth": 25.0,
         "round": 15.0,
         "min_hole": 500.0,
+        "pipeline": "Hull + Fillet",
+    }
+
+    # Available pipeline strategies (display name → method name)
+    PIPELINES = {
+        "Hull + Fillet": "_pipeline_hull_fillet",
+        "Classic": "_pipeline_classic",
+        "Morph + Fillet": "_pipeline_morph_fillet",
     }
 
     # Path for optional user defaults file (next to the script)
@@ -62,6 +70,7 @@ class StickerMaker:
         self.var_smooth = tk.DoubleVar(value=defaults["smooth"])
         self.var_round = tk.DoubleVar(value=defaults["round"])
         self.var_min_hole = tk.DoubleVar(value=defaults["min_hole"])
+        self.var_pipeline = tk.StringVar(value=defaults.get("pipeline", "Hull + Fillet"))
 
         # Map setting keys to their tk vars for load/save
         self._settings_map = {
@@ -143,6 +152,15 @@ class StickerMaker:
         # Controls panel
         ctrl_frame = ttk.LabelFrame(main, text="Controls", padding=8)
         ctrl_frame.grid(row=0, column=1, sticky="nsew")
+
+        # Pipeline selector
+        pipe_frame = ttk.Frame(ctrl_frame)
+        pipe_frame.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(pipe_frame, text="Pipeline").pack(anchor=tk.W)
+        pipe_combo = ttk.Combobox(pipe_frame, textvariable=self.var_pipeline,
+                                  values=list(self.PIPELINES.keys()),
+                                  state="readonly", width=20)
+        pipe_combo.pack(fill=tk.X)
 
         self._add_slider(ctrl_frame, "BG Tolerance", self.var_tolerance, 0, 120,
                          "How aggressively to detect and remove the background.\n"
@@ -258,7 +276,9 @@ class StickerMaker:
     # ------------------------------------------------------------------ #
     def _get_settings_dict(self) -> dict:
         """Return current slider values as a plain dict."""
-        return {key: var.get() for key, var in self._settings_map.items()}
+        d = {key: var.get() for key, var in self._settings_map.items()}
+        d["pipeline"] = self.var_pipeline.get()
+        return d
 
     def _apply_settings_dict(self, data: dict):
         """Apply settings from a dict, ignoring unknown keys."""
@@ -268,6 +288,8 @@ class StickerMaker:
                     var.set(float(data[key]))
                 except (ValueError, TypeError):
                     pass
+        if "pipeline" in data and data["pipeline"] in self.PIPELINES:
+            self.var_pipeline.set(data["pipeline"])
 
     def _load_defaults(self) -> dict:
         """Load defaults: built-in, then overlay user defaults file if present."""
@@ -278,7 +300,10 @@ class StickerMaker:
                     user_defaults = json.load(f)
                 for key in defaults:
                     if key in user_defaults:
-                        defaults[key] = float(user_defaults[key])
+                        if key == "pipeline":
+                            defaults[key] = str(user_defaults[key])
+                        else:
+                            defaults[key] = float(user_defaults[key])
             except (json.JSONDecodeError, OSError) as e:
                 log.warning("Could not load defaults file: %s", e)
         return defaults
@@ -418,78 +443,172 @@ class StickerMaker:
             messagebox.showerror("Processing Error", str(e))
 
     def _run_pipeline(self):
+        """Dispatch to the selected pipeline strategy."""
+        pipeline_name = self.var_pipeline.get()
+        method_name = self.PIPELINES.get(pipeline_name)
+        if not method_name or not hasattr(self, method_name):
+            messagebox.showerror("Error", f"Unknown pipeline: {pipeline_name}")
+            return
+
+        log.debug("Pipeline: %s", pipeline_name)
+        method = getattr(self, method_name)
+        method()
+
+    def _get_pipeline_params(self):
+        """Read current slider values into a dict for pipeline methods."""
         bgr = self.source_image
         h, w = bgr.shape[:2]
-        tolerance = self.var_tolerance.get()
-        border_px = int(round(self.var_border.get()))
-        merge_px = int(round(self.var_merge.get()))
-        smooth_px = int(round(self.var_smooth.get()))
-        round_px = int(round(self.var_round.get()))
-        min_hole = int(round(self.var_min_hole.get()))
+        return {
+            "bgr": bgr,
+            "h": h, "w": w,
+            "tolerance": self.var_tolerance.get(),
+            "border_px": int(round(self.var_border.get())),
+            "merge_px": int(round(self.var_merge.get())),
+            "smooth_px": int(round(self.var_smooth.get())),
+            "round_px": int(round(self.var_round.get())),
+            "min_hole": int(round(self.var_min_hole.get())),
+        }
 
-        log.debug("Processing: %dx%d, tol=%s, border=%d, merge=%d, smooth=%d, "
-                  "round=%d, hole=%d", w, h, tolerance, border_px, merge_px,
-                  smooth_px, round_px, min_hole)
-
-        # ---- Step 1: Build foreground mask ----
+    def _build_foreground(self, bgr, h, w, tolerance, min_hole, **_kw):
+        """Common step: detect foreground, apply alpha, remove noise."""
         fg_mask = self._detect_foreground(bgr, tolerance)
-        log.debug("  Step 1 - Foreground pixels: %d / %d",
-                  np.count_nonzero(fg_mask), h * w)
+        log.debug("  Foreground pixels: %d / %d", np.count_nonzero(fg_mask), h * w)
 
-        # If the source had alpha, combine
         if self.source_alpha is not None:
             alpha_mask = (self.source_alpha > 10).astype(np.uint8) * 255
             fg_mask = cv2.bitwise_and(fg_mask, alpha_mask)
             log.debug("  Alpha combined: %d", np.count_nonzero(fg_mask))
 
-        # ---- Step 2: Remove tiny noise speckles (not content) ----
-        # Use a small fixed threshold so text chars aren't wiped out
         noise_threshold = max(20, int(h * w * 0.0002))
         fg_mask = self._remove_small_components(fg_mask, min_area=noise_threshold)
-        log.debug("  Step 2 - After noise removal (thresh=%d): %d",
-                  noise_threshold, np.count_nonzero(fg_mask))
+        log.debug("  After noise removal: %d", np.count_nonzero(fg_mask))
+        return fg_mask
 
-        # ---- Step 3: Build concave hull silhouette (merge) ----
-        hull_mask = self._concave_hull_mask(fg_mask, merge_px)
-        log.debug("  Step 3 - After hull merge: %d", np.count_nonzero(hull_mask))
-
-        # ---- Step 3b: Fill interior holes in the hull ----
-        hull_mask = self._fill_holes(hull_mask, min_hole_area=min_hole)
-        log.debug("  Step 3b - After hole fill: %d", np.count_nonzero(hull_mask))
-
-        # ---- Step 4: Expand the hull outward for bubble border ----
+    def _apply_border(self, mask, border_px, **_kw):
+        """Common step: dilate mask outward for bubble border."""
         if border_px > 0:
             kern_size = border_px * 2 + 1
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
                                                (kern_size, kern_size))
-            bubble_mask = cv2.dilate(hull_mask, kernel, iterations=1)
-        else:
-            bubble_mask = hull_mask.copy()
-        log.debug("  Step 4 - After border expand: %d", np.count_nonzero(bubble_mask))
+            return cv2.dilate(mask, kernel, iterations=1)
+        return mask.copy()
 
-        # ---- Step 5: Gaussian de-jag to remove pixel staircasing ----
-        dejag_k = max(3, (border_px // 3) * 2 + 1)
-        bubble_mask = cv2.GaussianBlur(bubble_mask, (dejag_k, dejag_k), 0)
-        _, bubble_mask = cv2.threshold(bubble_mask, 127, 255, cv2.THRESH_BINARY)
-        log.debug("  Step 5 - After de-jag: %d", np.count_nonzero(bubble_mask))
-
-        # ---- Step 6: Fillet corners for smooth rounded outline ----
-        bubble_mask = self._smooth_mask(bubble_mask, smooth_px, round_px)
-        log.debug("  Step 6 - After fillet: %d", np.count_nonzero(bubble_mask))
-
-        # ---- Step 7: Final hole fill ----
-        bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
-        log.debug("  Step 7 - After final hole fill: %d", np.count_nonzero(bubble_mask))
-
-        # ---- Step 8: Compose final RGBA image ----
+    def _compose_result(self, bgr, bubble_mask):
+        """Common step: compose RGBA, update preview."""
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         rgba = np.dstack([rgb, bubble_mask])
         self.result_image = Image.fromarray(rgba, "RGBA")
-        log.debug("  Step 8 - Result: %s, mode=%s",
+        log.debug("  Result: %s, mode=%s",
                   self.result_image.size, self.result_image.mode)
-
         self._show_pil_on_canvas(self.result_image)
         self.status.config(text="Processing complete. Ready to export.")
+
+    # ---- Pipeline: Hull + Fillet ----
+    def _pipeline_hull_fillet(self):
+        """Hull-based merge, Gaussian de-jag, then corner filleting.
+
+        Best for: logos with icon + text, clean backgrounds.
+        Flow: mask → hull merge → dilate → de-jag → fillet → compose
+        """
+        p = self._get_pipeline_params()
+        fg_mask = self._build_foreground(**p)
+
+        hull_mask = self._concave_hull_mask(fg_mask, p["merge_px"])
+        log.debug("  After hull merge: %d", np.count_nonzero(hull_mask))
+
+        hull_mask = self._fill_holes(hull_mask, min_hole_area=p["min_hole"])
+        bubble_mask = self._apply_border(hull_mask, **p)
+        log.debug("  After border: %d", np.count_nonzero(bubble_mask))
+
+        dejag_k = max(3, (p["border_px"] // 3) * 2 + 1)
+        bubble_mask = cv2.GaussianBlur(bubble_mask, (dejag_k, dejag_k), 0)
+        _, bubble_mask = cv2.threshold(bubble_mask, 127, 255, cv2.THRESH_BINARY)
+        log.debug("  After de-jag: %d", np.count_nonzero(bubble_mask))
+
+        bubble_mask = self._smooth_mask(bubble_mask, p["smooth_px"], p["round_px"])
+        bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
+        log.debug("  Final: %d", np.count_nonzero(bubble_mask))
+
+        self._compose_result(p["bgr"], bubble_mask)
+
+    # ---- Pipeline: Classic ----
+    def _pipeline_classic(self):
+        """Original morph-close merge with Gaussian blur smoothing.
+
+        Best for: simple shapes, when fillet creates too-angular outlines.
+        Flow: mask → morph close → dilate → Gaussian smooth → compose
+        """
+        p = self._get_pipeline_params()
+        fg_mask = self._build_foreground(**p)
+
+        # Morph close to merge nearby components
+        if p["merge_px"] > 0:
+            kern_size = p["merge_px"] * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                               (kern_size, kern_size))
+            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+            log.debug("  After morph close: %d", np.count_nonzero(fg_mask))
+
+        fg_mask = self._remove_small_components(fg_mask, min_area=p["min_hole"])
+        fg_mask = self._fill_holes(fg_mask, min_hole_area=p["min_hole"])
+        bubble_mask = self._apply_border(fg_mask, **p)
+        log.debug("  After border: %d", np.count_nonzero(bubble_mask))
+
+        # Gaussian blur smoothing
+        if p["smooth_px"] > 0:
+            ksize = p["smooth_px"] * 2 + 1
+            bubble_mask = cv2.GaussianBlur(bubble_mask, (ksize, ksize), 0)
+            _, bubble_mask = cv2.threshold(bubble_mask, 127, 255,
+                                           cv2.THRESH_BINARY)
+            log.debug("  After smooth: %d", np.count_nonzero(bubble_mask))
+
+        # Morph open+close for corner rounding
+        if p["round_px"] > 0:
+            rk = p["round_px"] * 2 + 1
+            round_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rk, rk))
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_OPEN,
+                                           round_kernel)
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_CLOSE,
+                                           round_kernel)
+            log.debug("  After rounding: %d", np.count_nonzero(bubble_mask))
+
+        bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
+        log.debug("  Final: %d", np.count_nonzero(bubble_mask))
+
+        self._compose_result(p["bgr"], bubble_mask)
+
+    # ---- Pipeline: Morph + Fillet ----
+    def _pipeline_morph_fillet(self):
+        """Morph-close merge with corner fillet smoothing.
+
+        Best for: when hull merge is too aggressive but you want clean corners.
+        Flow: mask → morph close → dilate → de-jag → fillet → compose
+        """
+        p = self._get_pipeline_params()
+        fg_mask = self._build_foreground(**p)
+
+        # Morph close to merge nearby components
+        if p["merge_px"] > 0:
+            kern_size = p["merge_px"] * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                               (kern_size, kern_size))
+            fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
+            log.debug("  After morph close: %d", np.count_nonzero(fg_mask))
+
+        fg_mask = self._remove_small_components(fg_mask, min_area=p["min_hole"])
+        fg_mask = self._fill_holes(fg_mask, min_hole_area=p["min_hole"])
+        bubble_mask = self._apply_border(fg_mask, **p)
+        log.debug("  After border: %d", np.count_nonzero(bubble_mask))
+
+        dejag_k = max(3, (p["border_px"] // 3) * 2 + 1)
+        bubble_mask = cv2.GaussianBlur(bubble_mask, (dejag_k, dejag_k), 0)
+        _, bubble_mask = cv2.threshold(bubble_mask, 127, 255, cv2.THRESH_BINARY)
+
+        bubble_mask = self._smooth_mask(bubble_mask, p["smooth_px"], p["round_px"])
+        bubble_mask = self._fill_holes(bubble_mask, min_hole_area=0)
+        log.debug("  Final: %d", np.count_nonzero(bubble_mask))
+
+        self._compose_result(p["bgr"], bubble_mask)
 
     def _detect_foreground(self, bgr: np.ndarray, tolerance: int) -> np.ndarray:
         """Detect foreground by comparing each pixel to the dominant background color.
