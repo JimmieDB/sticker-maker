@@ -53,10 +53,34 @@ pipenv run python3 sticker_maker.py
 ## Workflow
 
 1. **File > Open Image** (Ctrl+O) — load a PNG, JPG, or WebP
-2. Adjust sliders to taste
-3. Click **Process**
-4. **File > Export PNG** (Ctrl+E) — save the final transparent PNG
-5. Import the PNG into Cricut Design Space as a print-then-cut image
+2. Click **Auto** to estimate settings, or adjust sliders manually
+3. Click **Process** (or **Auto+Process** / Ctrl+P for one click)
+4. Try **Compare** to see all pipelines side-by-side, click a tile to select
+5. **File > Export PNG** (Ctrl+E) — save the final transparent PNG
+6. Import the PNG into Cricut Design Space as a print-then-cut image
+
+Works over X forwarding — run on a remote machine and see the GUI on your local display.
+
+## Pipelines
+
+Six processing strategies are available via the Pipeline dropdown. Each uses the same slider values but applies them differently.
+
+| Pipeline | Merge Method | Smoothing | Best For |
+|----------|-------------|-----------|----------|
+| **Hull + Fillet** | Dilate/contour hull | De-jag + corner fillet arcs | Logos with icon + text, clean backgrounds |
+| **Hull + Blur** | Dilate/contour hull | Gaussian blur + morph rounding | Soft bubble look with hull-based merging |
+| **Classic** | Morphological close | Gaussian blur + morph rounding | Simple shapes, softer outlines |
+| **Morph + Fillet** | Morphological close | De-jag + corner fillet arcs | When hull is too aggressive but you want clean corners |
+| **Convex Wrap** | Convex hull | Gaussian blur | Smoothest possible shape, compact logos |
+| **Tight Outline** | Minimal close | De-jag + corner fillet arcs | Cut line close to artwork, minimal border |
+
+### Comparison View
+
+Click **Compare** to open a window showing all 6 pipelines rendered side-by-side with your current slider settings. The current pipeline is highlighted in green. Click any tile to select that pipeline, then **Process** to apply it.
+
+### Adding New Pipelines
+
+Add a method named `_pipeline_yourname(self, p)` that accepts a params dict and returns a bubble mask. Register it in the `PIPELINES` dict. The common helpers (`_build_foreground`, `_apply_border`, `_concave_hull_mask`, `_smooth_mask`, `_fill_holes`) handle the boilerplate.
 
 ## Controls
 
@@ -64,19 +88,49 @@ pipenv run python3 sticker_maker.py
 |--------|---------|-------------|
 | BG Tolerance | 30 | How aggressively the background is removed. Raise for light gray backgrounds. |
 | Border Size | 40 | Pixel thickness of the sticker bubble border around the artwork. |
-| Merge Strength | 30 | Closes gaps between nearby elements (icon + text). Raise if they get separate bubbles. |
-| Smoothing | 25 | Softens jagged edges on the bubble outline. |
-| Corner Rounding | 15 | Rounds off sharp corners for a more natural bubble shape. |
+| Merge Strength | 30 | Hull tightness for merging elements (icon + text). Higher bridges larger gaps. |
+| Smoothing | 25 | Controls polygon simplification / blur strength depending on pipeline. |
+| Corner Rounding | 15 | Fillet arc radius or morph rounding kernel size depending on pipeline. |
 | Min Hole Size | 500 | Interior holes smaller than this (in pixels) are filled in. |
+
+### Auto-Estimation
+
+Click **Auto** to analyze the loaded image and set all sliders automatically based on:
+- Background color uniformity (tolerance)
+- Nearest-neighbor gaps between components (merge strength)
+- Image dimensions (border, smoothing, rounding scaled to shorter side)
+
+**Auto+Process** (Ctrl+P) runs both in one step.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|----------|--------|
+| Ctrl+O | Open image |
+| Ctrl+E | Export PNG |
+| Ctrl+P | Auto + Process |
+| Ctrl+L | Load preset |
+| Ctrl+S | Save preset |
+| Ctrl+X | Exit |
 
 ## Presets and Defaults
 
-- **Settings > Save Preset** (Ctrl+S) — save current slider values to a JSON file
+- **Settings > Save Preset** (Ctrl+S) — save current slider values and pipeline to a JSON file
 - **Settings > Load Preset** (Ctrl+L) — load a preset, applying only matching keys
 - **Settings > Save as Defaults** — writes `sticker_defaults.json`, used on every launch
 - **Settings > Reset to Defaults** — restores values from `sticker_defaults.json` or built-in defaults
 
-Preset files are simple JSON and forward-compatible — missing keys are ignored, so older presets work with newer versions of the tool.
+Preset files are simple JSON and forward-compatible — missing keys are ignored, so older presets work with newer versions of the tool. Pipeline selection is included in presets.
+
+## Test Samples
+
+The `samples/` directory contains 5 generated test images covering various layouts:
+
+1. Icon above text (star + text, white background)
+2. Text only (two lines, light gray background)
+3. Circle badge with small text below
+4. Wide banner with text above and below
+5. Multiple overlapping shapes with text below
 
 ## License
 
