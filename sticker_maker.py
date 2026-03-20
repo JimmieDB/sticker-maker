@@ -63,6 +63,12 @@ class StickerMaker:
         self.source_path: Optional[Path] = None
         self.result_image: Optional[Image.Image] = None  # final PIL RGBA
 
+        # Preview zoom/pan state
+        self._zoom = 0.0       # 0.0 = auto-fit, >0 = explicit zoom level
+        self._pan_x = 0        # pan offset in image pixels
+        self._pan_y = 0
+        self._drag_start = None  # (x, y) for drag panning
+
         # Load defaults: built-in, then overlay user defaults file if present
         defaults = self._load_defaults()
 
@@ -204,8 +210,14 @@ class StickerMaker:
         self.status = ttk.Label(self.root, text="Ready", relief=tk.SUNKEN, padding=2)
         self.status.pack(fill=tk.X, side=tk.BOTTOM)
 
-        # Bind canvas resize to redraw preview
+        # Bind canvas resize, zoom, and pan
         self.canvas.bind("<Configure>", lambda e: self._update_preview())
+        self.canvas.bind("<Button-4>", lambda e: self._zoom_preview(1.2))   # scroll up
+        self.canvas.bind("<Button-5>", lambda e: self._zoom_preview(0.8))   # scroll down
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)               # Windows/macOS
+        self.canvas.bind("<ButtonPress-1>", self._pan_start)
+        self.canvas.bind("<B1-Motion>", self._pan_move)
+        self.canvas.bind("<Double-Button-1>", lambda e: self._zoom_reset())
 
     def _add_slider(self, parent, label: str, var: tk.DoubleVar,
                     from_: float, to: float, tooltip: str):
@@ -1174,11 +1186,75 @@ class StickerMaker:
     def _show_pil_on_canvas(self, pil_image: Image.Image):
         """Display a PIL RGBA image on the canvas, fitting it to canvas size."""
         self._preview_source = pil_image
+        # Reset zoom/pan for new image
+        self._zoom = 0.0
+        self._pan_x = 0
+        self._pan_y = 0
         # Try immediately, and also schedule a deferred draw in case
         # the canvas hasn't been laid out yet
         self.root.update_idletasks()
         self._update_preview()
         self.root.after(50, self._update_preview)
+
+    def _get_auto_scale(self):
+        """Calculate the auto-fit scale for the current image and canvas."""
+        if not hasattr(self, "_preview_source") or self._preview_source is None:
+            return 1.0
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw < 10 or ch < 10:
+            return 1.0
+        iw, ih = self._preview_source.size
+        return min(cw / iw, ch / ih, 1.0)
+
+    def _zoom_preview(self, factor):
+        """Zoom in/out by a factor, preserving aspect ratio."""
+        if not hasattr(self, "_preview_source") or self._preview_source is None:
+            return
+        auto_scale = self._get_auto_scale()
+        current = self._zoom if self._zoom > 0 else auto_scale
+        new_zoom = current * factor
+        # Clamp between 10% of auto and 10x
+        new_zoom = max(auto_scale * 0.1, min(auto_scale * 10, new_zoom))
+        self._zoom = new_zoom
+        self._update_preview()
+        pct = int(self._zoom / auto_scale * 100)
+        self.status.config(text=f"Zoom: {pct}% (scroll to zoom, drag to pan, "
+                           "double-click to reset)")
+
+    def _on_mousewheel(self, event):
+        """Handle MouseWheel event (Windows/macOS style)."""
+        if event.delta > 0:
+            self._zoom_preview(1.2)
+        else:
+            self._zoom_preview(0.8)
+
+    def _zoom_reset(self):
+        """Reset to auto-fit zoom."""
+        self._zoom = 0.0
+        self._pan_x = 0
+        self._pan_y = 0
+        self._update_preview()
+        self.status.config(text="Zoom reset to fit.")
+
+    def _pan_start(self, event):
+        """Start drag panning."""
+        self._drag_start = (event.x, event.y)
+
+    def _pan_move(self, event):
+        """Pan the preview by dragging."""
+        if self._drag_start is None:
+            return
+        if self._zoom <= 0:
+            return  # no panning in auto-fit mode
+        dx = event.x - self._drag_start[0]
+        dy = event.y - self._drag_start[1]
+        self._drag_start = (event.x, event.y)
+        # Convert screen delta to image-pixel delta
+        scale = self._zoom if self._zoom > 0 else self._get_auto_scale()
+        self._pan_x -= dx / scale
+        self._pan_y -= dy / scale
+        self._update_preview()
 
     def _update_preview(self, _event=None):
         """Redraw the preview image scaled to fit the current canvas size."""
@@ -1192,13 +1268,46 @@ class StickerMaker:
             return
 
         iw, ih = pil_image.size
-        scale = min(cw / iw, ch / ih, 1.0)
+
+        # Determine scale
+        if self._zoom > 0:
+            scale = self._zoom
+        else:
+            scale = min(cw / iw, ch / ih, 1.0)
+
         new_w = max(1, int(iw * scale))
         new_h = max(1, int(ih * scale))
 
-        # Composite onto checkerboard to show transparency
-        display = self._make_checkerboard(new_w, new_h, 12)
+        # Scale the image
         resized = pil_image.resize((new_w, new_h), Image.LANCZOS)
+
+        # Determine the visible crop region if zoomed in
+        if new_w > cw or new_h > ch:
+            # Center of view in image-pixel coords
+            cx = iw / 2 + self._pan_x
+            cy = ih / 2 + self._pan_y
+
+            # Clamp center so we don't pan past edges
+            half_view_w = cw / scale / 2
+            half_view_h = ch / scale / 2
+            cx = max(half_view_w, min(iw - half_view_w, cx))
+            cy = max(half_view_h, min(ih - half_view_h, cy))
+            self._pan_x = cx - iw / 2
+            self._pan_y = cy - ih / 2
+
+            # Crop region in the resized image
+            crop_x = int((cx - half_view_w) * scale)
+            crop_y = int((cy - half_view_h) * scale)
+            crop_x = max(0, min(new_w - cw, crop_x))
+            crop_y = max(0, min(new_h - ch, crop_y))
+            resized = resized.crop((crop_x, crop_y,
+                                    crop_x + cw, crop_y + ch))
+            disp_w, disp_h = resized.size
+        else:
+            disp_w, disp_h = new_w, new_h
+
+        # Composite onto checkerboard to show transparency
+        display = self._make_checkerboard(disp_w, disp_h, 12)
         display.paste(resized, (0, 0), resized)
 
         self._tk_photo = ImageTk.PhotoImage(display)
