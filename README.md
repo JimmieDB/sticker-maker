@@ -4,21 +4,43 @@ A Python desktop tool for creating print-then-cut PNGs for Cricut Design Space.
 
 Takes a logo or image, removes the background, builds a smooth rounded "sticker bubble" silhouette around the visible artwork, and exports a single transparent PNG. The transparency boundary defines the Cricut cut path — no separate SVG needed.
 
-## Requirements
-
-- Python 3.10+
-- pipenv
-
 ## Installation
+
+### Option 1: Standalone executable (recommended for end users)
+
+Build a single-file executable with no Python dependency:
 
 ```bash
 cd sticker_fixes
-pipenv install pillow opencv-python numpy
+pipenv install
+pipenv run pyinstaller --clean sticker_maker.spec
+```
+
+Install to `/opt` and add to the application menu:
+
+```bash
+sudo ./install.sh
+```
+
+Then launch "Sticker Maker" from your application menu, or run directly:
+
+```bash
+/opt/sticker-maker/sticker-maker
+```
+
+### Option 2: Run from source (for development)
+
+Requires Python 3.10+ and pipenv.
+
+```bash
+cd sticker_fixes
+pipenv install pillow opencv-python-headless numpy
+pipenv run python3 sticker_maker.py
 ```
 
 ### Additional Packages
 
-On some systems you may need to install additional dependencies for OpenCV or Tkinter to work properly:
+On some systems you may need to install Tkinter separately:
 
 **Debian/Ubuntu:**
 ```bash
@@ -30,15 +52,21 @@ sudo apt install python3-tk
 sudo dnf install python3-tkinter
 ```
 
-**Note:** The OpenCV PyPI package is `opencv-python`, not `cv2`. If you get `ModuleNotFoundError: No module named 'cv2'`, run:
+**Note:** The OpenCV PyPI package is `opencv-python-headless` (or `opencv-python`), not `cv2`. If you get `ModuleNotFoundError: No module named 'cv2'`, run:
 ```bash
-pipenv install opencv-python
+pipenv install opencv-python-headless
 ```
 
 ## Usage
 
+From source:
 ```bash
 pipenv run python3 sticker_maker.py
+```
+
+Installed:
+```bash
+/opt/sticker-maker/sticker-maker
 ```
 
 ### Command-line options
