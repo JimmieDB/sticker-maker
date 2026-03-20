@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Sticker Maker
+Comment=Create print-then-cut PNGs for Cricut Design Space
+Exec=/opt/sticker-maker/sticker-maker
+Icon=/opt/sticker-maker/sticker-maker.png
+Terminal=false
+Type=Application
+Categories=Graphics;ImageProcessing;
+StartupNotify=true

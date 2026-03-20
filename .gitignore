@@ -6,5 +6,11 @@ __pycache__/
 # Virtual environments
 .venv/
 
-# Test/export images
+# Test/export images (except the app icon)
 *.png
+!sticker-maker.png
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
