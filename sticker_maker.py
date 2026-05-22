@@ -47,6 +47,7 @@ class StickerMaker:
         "Morph + Fillet": "_pipeline_morph_fillet",
         "Convex Wrap": "_pipeline_convex_wrap",
         "Tight Outline": "_pipeline_tight_outline",
+        "Edge Detect": "_pipeline_edge_detect",
     }
 
     # Path for optional user defaults file (next to the script)
@@ -800,6 +801,188 @@ class StickerMaker:
 
         bubble_mask = self._smooth_mask(bubble_mask, p["smooth_px"], p["round_px"])
         return self._fill_holes(bubble_mask, min_hole_area=0)
+
+    # ---- Pipeline: Edge Detect ----
+    def _pipeline_edge_detect(self, p):
+        """Detects an existing die-cut border drawn into the image.
+
+        Best for: AI-generated sticker images (e.g. ChatGPT) that already
+        have a visible border outline with drop shadow baked into the PNG.
+        Finds the border contour rather than generating a new silhouette.
+        Works with both white and colored backgrounds.
+
+        Uses a hybrid strategy:
+        - White/light backgrounds: color-distance threshold (the border
+          is white-on-white so Canny can't see it, but the drop shadow
+          creates a clear brightness boundary).
+        - Colored/dark backgrounds: Canny edge detection on the color-
+          distance map, then flood-fill from image borders to find the
+          sticker interior (the border line blocks the flood).
+        """
+        bgr = p["bgr"]
+        h, w = p["h"], p["w"]
+        img_area = h * w
+
+        # Sample background color from corners
+        sample_size = max(5, min(h // 10, w // 10, 30))
+        corners = [
+            bgr[0:sample_size, 0:sample_size],
+            bgr[0:sample_size, w - sample_size:w],
+            bgr[h - sample_size:h, 0:sample_size],
+            bgr[h - sample_size:h, w - sample_size:w],
+        ]
+        samples = np.vstack([c.reshape(-1, 3) for c in corners])
+        bg_color = np.median(samples, axis=0).astype(np.float32)
+        bg_brightness = float(np.mean(bg_color))
+        log.debug("  Edge detect bg color (BGR): %s, brightness: %.0f",
+                  bg_color, bg_brightness)
+
+        # Color distance from background for every pixel
+        diff = np.linalg.norm(bgr.astype(np.float32) - bg_color, axis=2)
+
+        # Choose strategy based on background brightness.
+        # White/light bg (>220): the border is white so Canny can't see
+        # it — use color-distance threshold instead.
+        # Colored/dark bg (<220): Canny + flood-fill to find the border
+        # edge precisely, excluding the drop shadow/glow.
+        if bg_brightness > 220:
+            interior = self._edge_detect_threshold(
+                diff, h, w, img_area, p)
+        else:
+            interior = self._edge_detect_canny_flood(
+                diff, h, w, img_area, p)
+
+        # Also incorporate source alpha if present
+        if self.source_alpha is not None:
+            alpha_mask = (self.source_alpha > 10).astype(np.uint8) * 255
+            interior = cv2.bitwise_and(interior, alpha_mask)
+
+        # Clean up noise — remove tiny specks
+        noise_threshold = max(50, int(img_area * 0.001))
+        interior = self._remove_small_components(
+            interior, min_area=noise_threshold)
+
+        # Fill holes inside the detected sticker region
+        interior = self._fill_holes(
+            interior, min_hole_area=p["min_hole"])
+
+        # Find contours and keep the largest (the sticker outline)
+        contours, _ = cv2.findContours(interior, cv2.RETR_EXTERNAL,
+                                        cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            log.warning("  Edge detect: no contours found")
+            return interior
+
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)
+        largest = contours[0]
+        log.debug("  Largest contour area: %d (of %d contours)",
+                  cv2.contourArea(largest), len(contours))
+
+        bubble_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(bubble_mask, [largest], -1, 255, cv2.FILLED)
+
+        # Include other significant contours (>5% of largest)
+        largest_area = cv2.contourArea(largest)
+        for cnt in contours[1:]:
+            if cv2.contourArea(cnt) > largest_area * 0.05:
+                cv2.drawContours(bubble_mask, [cnt], -1, 255, cv2.FILLED)
+
+        # Apply border expansion if set
+        if p["border_px"] > 0:
+            bubble_mask = self._apply_border(bubble_mask, **p)
+
+        # Smooth the detected edge
+        if p["smooth_px"] > 0:
+            ksize = p["smooth_px"] * 2 + 1
+            bubble_mask = cv2.GaussianBlur(bubble_mask, (ksize, ksize), 0)
+            _, bubble_mask = cv2.threshold(bubble_mask, 127, 255,
+                                            cv2.THRESH_BINARY)
+
+        if p["round_px"] > 0:
+            rk = p["round_px"] * 2 + 1
+            rk_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rk, rk))
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_OPEN,
+                                            rk_kern)
+            bubble_mask = cv2.morphologyEx(bubble_mask, cv2.MORPH_CLOSE,
+                                            rk_kern)
+
+        return self._fill_holes(bubble_mask, min_hole_area=0)
+
+    def _edge_detect_threshold(self, diff, h, w, img_area, p):
+        """Edge detect sub-strategy for white/light backgrounds.
+
+        Uses color-distance threshold to find sticker region.  On white
+        backgrounds the border line is near-white, so Canny can't see it,
+        but the drop shadow creates a clear color-distance boundary.
+        """
+        # Map tolerance (0-120) to color distance threshold.
+        # Default tolerance 30 → threshold ~25, which works well for
+        # typical AI-generated sticker images with subtle shadows.
+        color_thresh = max(5, p["tolerance"] * 0.5 + 10)
+        log.debug("  White bg: color distance threshold: %.1f", color_thresh)
+
+        content_mask = (diff > color_thresh).astype(np.uint8) * 255
+
+        # Fill holes (bright areas inside the sticker)
+        content_mask = self._fill_holes(
+            content_mask, min_hole_area=p["min_hole"])
+
+        return content_mask
+
+    def _edge_detect_canny_flood(self, diff, h, w, img_area, p):
+        """Edge detect sub-strategy for colored/dark backgrounds.
+
+        Uses Canny on the color-distance map to find the border edge,
+        then flood-fills from image borders.  Everything the flood can't
+        reach (blocked by the border edge) is the sticker interior.
+        """
+        # Normalize color distance to 0-255 for Canny
+        diff_max = max(diff.max(), 1)
+        diff_norm = np.clip(diff / diff_max * 255, 0, 255).astype(np.uint8)
+
+        blurred = cv2.GaussianBlur(diff_norm, (5, 5), 1.5)
+
+        # Map tolerance to Canny sensitivity
+        canny_low = max(10, int(15 + p["tolerance"] * 0.3))
+        canny_high = canny_low * 3
+        log.debug("  Colored bg: Canny %d/%d", canny_low, canny_high)
+
+        edges = cv2.Canny(blurred, canny_low, canny_high)
+
+        # Close gaps in the edge line so flood fill is blocked
+        close_size = max(5, min(15, 5 + p["merge_px"] // 8))
+        close_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (close_size, close_size))
+        edges_closed = cv2.dilate(edges, close_kernel, iterations=2)
+        edges_closed = cv2.morphologyEx(
+            edges_closed, cv2.MORPH_CLOSE, close_kernel)
+
+        # Flood fill from image border points to mark the exterior
+        flood_mask = edges_closed.copy()
+        fill_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
+
+        border_seeds = [
+            (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+            (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
+        ]
+        for sx, sy in border_seeds:
+            if flood_mask[sy, sx] == 0:
+                cv2.floodFill(flood_mask, fill_mask, (sx, sy), 128)
+
+        # Interior = not reached by flood, plus the edge pixels
+        interior = (
+            (flood_mask != 128) & (flood_mask != 255)
+        ).astype(np.uint8) * 255
+        interior = cv2.bitwise_or(interior, edges_closed)
+
+        # Dilate to push past the border line width (~8-15px typical)
+        border_line_px = max(3, close_size)
+        border_line_kern = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (border_line_px * 2 + 1, border_line_px * 2 + 1))
+        interior = cv2.dilate(interior, border_line_kern, iterations=1)
+
+        return interior
 
     def _detect_foreground(self, bgr: np.ndarray, tolerance: int) -> np.ndarray:
         """Detect foreground by comparing each pixel to the dominant background color.
